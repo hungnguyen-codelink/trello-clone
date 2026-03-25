@@ -1,0 +1,1875 @@
+openapi: 3.1.0
+
+info:
+  title: Trello Clone API
+  version: 1.0.0
+  description: |
+    REST API for the Trello Clone collaborative Kanban board application.
+
+    ## Overview
+    All endpoints are prefixed with `/api/v1`. Protected endpoints require a short-lived
+    JWT access token passed as a Bearer token in the `Authorization` header. Token refresh
+    is handled transparently via an HttpOnly `refreshToken` cookie on `POST /auth/refresh`.
+
+    ## Authentication Flow
+    1. `POST /auth/register` or `POST /auth/login` → returns `accessToken` (15 min JWT) + sets `refreshToken` HttpOnly cookie (30 days).
+    2. Include `Authorization: Bearer <accessToken>` on every protected request.
+    3. When the access token expires, the client calls `POST /auth/refresh` (cookie is sent automatically).
+    4. `POST /auth/logout` deletes the refresh token from DB and clears the cookie.
+
+    ## Error Format
+    All error responses use the standard shape:
+    ```json
+    {
+      "code": "ERROR_CODE_CONSTANT",
+      "message": "Human-readable description",
+      "errors": [{ "field": "email", "message": "Invalid email format" }]
+    }
+    ```
+    The `errors` array is only present on `422 Unprocessable Entity` responses.
+
+    ## Real-Time
+    Board mutations (create / update / delete / move for lists and cards) also emit
+    Socket.IO events to the relevant `board:{boardId}` room. See the technical spec
+    (`technical.md §7`) for the full WebSocket event catalogue.
+
+  contact:
+    name: Trello Clone Team
+  license:
+    name: MIT
+
+servers:
+  - url: http://localhost:4000/api/v1
+    description: Local development
+  - url: https://api.trello-clone.example.com/api/v1
+    description: Production
+
+tags:
+  - name: Auth
+    description: Registration, login, token refresh, logout, and current-user profile.
+  - name: Boards
+    description: CRUD operations for boards and board-level settings.
+  - name: Board Members
+    description: Invite, remove, and manage member roles on a board.
+  - name: Lists
+    description: Create, rename, reorder, mark-as-done, and delete lists within a board.
+  - name: Cards
+    description: Create, edit, move, reorder, and delete cards within lists.
+  - name: Card Assignees
+    description: Assign and unassign board members to/from a card.
+  - name: Notifications
+    description: Retrieve and mark in-app notifications as read.
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SECURITY SCHEMES
+# ─────────────────────────────────────────────────────────────────────────────
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Short-lived JWT access token (15 min). Obtain via `POST /auth/login` or
+        `POST /auth/register`. Refresh via `POST /auth/refresh`.
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # SHARED SCHEMAS
+  # ───────────────────────────────────────────────────────────────────────────
+  schemas:
+
+    # ── Primitives ────────────────────────────────────────────────────────────
+
+    Cuid:
+      type: string
+      description: Collision-resistant unique identifier (CUID format).
+      example: clxk2p9fy0000l203abc12def
+
+    IsoDateTime:
+      type: string
+      format: date-time
+      description: ISO 8601 UTC timestamp.
+      example: "2026-03-23T10:00:00.000Z"
+
+    AvatarColor:
+      type: string
+      pattern: "^#[0-9A-Fa-f]{6}$"
+      description: Hex color used for the user's avatar background.
+      example: "#4C9BE8"
+
+    BoardRole:
+      type: string
+      enum: [ADMIN, MEMBER]
+      description: |
+        - `ADMIN`: Can manage board settings, invite/remove members, mark Done list, delete board.
+        - `MEMBER`: Can create/edit/move/delete lists and cards.
+
+    LabelColor:
+      type: string
+      enum: [red, orange, yellow, green, blue, purple]
+      description: Predefined label color identifier.
+
+    # ── Domain Objects ────────────────────────────────────────────────────────
+
+    UserSummary:
+      type: object
+      description: Minimal user representation embedded in board/card responses.
+      required: [id, name, email, avatarColor]
+      properties:
+        id:
+          $ref: "#/components/schemas/Cuid"
+        name:
+          type: string
+          example: Jane Doe
+        email:
+          type: string
+          format: email
+          example: jane@example.com
+        avatarColor:
+          $ref: "#/components/schemas/AvatarColor"
+
+    UserProfile:
+      allOf:
+        - $ref: "#/components/schemas/UserSummary"
+        - type: object
+          required: [createdAt]
+          properties:
+            createdAt:
+              $ref: "#/components/schemas/IsoDateTime"
+
+    BoardSummary:
+      type: object
+      description: Lightweight board representation used on the dashboard.
+      required: [id, name, backgroundColor, memberCount, updatedAt, myRole]
+      properties:
+        id:
+          $ref: "#/components/schemas/Cuid"
+        name:
+          type: string
+          maxLength: 100
+          example: Project Alpha
+        backgroundColor:
+          type: string
+          pattern: "^#[0-9A-Fa-f]{6}$"
+          example: "#4C9BE8"
+        memberCount:
+          type: integer
+          minimum: 1
+          example: 4
+        updatedAt:
+          $ref: "#/components/schemas/IsoDateTime"
+        myRole:
+          $ref: "#/components/schemas/BoardRole"
+
+    BoardMember:
+      type: object
+      description: A user's membership record on a specific board, with their assigned-card count.
+      required: [userId, name, email, avatarColor, role, joinedAt, cardCount]
+      properties:
+        userId:
+          $ref: "#/components/schemas/Cuid"
+        name:
+          type: string
+          example: Jane Doe
+        email:
+          type: string
+          format: email
+          example: jane@example.com
+        avatarColor:
+          $ref: "#/components/schemas/AvatarColor"
+        role:
+          $ref: "#/components/schemas/BoardRole"
+        joinedAt:
+          $ref: "#/components/schemas/IsoDateTime"
+        cardCount:
+          type: integer
+          description: Number of cards on this board currently assigned to this member.
+          minimum: 0
+          example: 3
+
+    CardAssignee:
+      type: object
+      description: Minimal user info for a card assignee thumbnail.
+      required: [userId, name, avatarColor]
+      properties:
+        userId:
+          $ref: "#/components/schemas/Cuid"
+        name:
+          type: string
+          example: Jane Doe
+        avatarColor:
+          $ref: "#/components/schemas/AvatarColor"
+
+    Card:
+      type: object
+      description: A task card within a list.
+      required: [id, listId, title, order, labels, assignees, createdAt, updatedAt]
+      properties:
+        id:
+          $ref: "#/components/schemas/Cuid"
+        listId:
+          $ref: "#/components/schemas/Cuid"
+        title:
+          type: string
+          maxLength: 200
+          example: Fix login bug
+        description:
+          type: string
+          nullable: true
+          description: Markdown-formatted card description.
+          example: "## Steps to reproduce\n1. Go to /login\n2. ..."
+        order:
+          type: number
+          format: float
+          description: Fractional index for ordering within the list.
+          example: 1.5
+        dueDate:
+          type: string
+          format: date-time
+          nullable: true
+          description: ISO 8601 UTC due date, or null if not set.
+          example: "2026-03-28T00:00:00.000Z"
+        labels:
+          type: array
+          items:
+            $ref: "#/components/schemas/LabelColor"
+          example: ["red", "blue"]
+        assignees:
+          type: array
+          items:
+            $ref: "#/components/schemas/CardAssignee"
+        createdAt:
+          $ref: "#/components/schemas/IsoDateTime"
+        updatedAt:
+          $ref: "#/components/schemas/IsoDateTime"
+
+    List:
+      type: object
+      description: A column (list) on a board containing cards.
+      required: [id, boardId, name, order, isDoneList, cardCount, cards, createdAt, updatedAt]
+      properties:
+        id:
+          $ref: "#/components/schemas/Cuid"
+        boardId:
+          $ref: "#/components/schemas/Cuid"
+        name:
+          type: string
+          maxLength: 100
+          example: In Progress
+        order:
+          type: number
+          format: float
+          description: Fractional index for horizontal ordering on the board.
+          example: 2.0
+        isDoneList:
+          type: boolean
+          description: |
+            When true, cards in this list count as "done" for progress bar calculation.
+            Only one list per board can have isDoneList=true at a time.
+          example: false
+        cardCount:
+          type: integer
+          minimum: 0
+          description: Denormalized count of cards in this list.
+          example: 4
+        cards:
+          type: array
+          items:
+            $ref: "#/components/schemas/Card"
+        createdAt:
+          $ref: "#/components/schemas/IsoDateTime"
+        updatedAt:
+          $ref: "#/components/schemas/IsoDateTime"
+
+    BoardDetail:
+      type: object
+      description: Full board payload returned when opening a board view.
+      required: [id, name, backgroundColor, doneListId, members, lists, progress, updatedAt]
+      properties:
+        id:
+          $ref: "#/components/schemas/Cuid"
+        name:
+          type: string
+          maxLength: 100
+          example: Project Alpha
+        backgroundColor:
+          type: string
+          pattern: "^#[0-9A-Fa-f]{6}$"
+          example: "#4C9BE8"
+        doneListId:
+          type: string
+          nullable: true
+          description: |
+            The ID of the list currently designated as the "Done" list.
+            Null means the rightmost list is used implicitly.
+          example: clxk2p9fy0000l203abc99xyz
+        members:
+          type: array
+          items:
+            $ref: "#/components/schemas/BoardMember"
+        lists:
+          type: array
+          items:
+            $ref: "#/components/schemas/List"
+          description: All lists ordered by their `order` field (ascending).
+        progress:
+          $ref: "#/components/schemas/BoardProgress"
+        updatedAt:
+          $ref: "#/components/schemas/IsoDateTime"
+
+    BoardProgress:
+      type: object
+      description: Computed progress metrics for the board-level progress bar.
+      required: [totalCards, doneCards, percentage]
+      properties:
+        totalCards:
+          type: integer
+          minimum: 0
+          example: 10
+        doneCards:
+          type: integer
+          minimum: 0
+          description: Cards currently residing in the designated Done list.
+          example: 3
+        percentage:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 100
+          description: "(doneCards / totalCards) * 100, rounded to 1 decimal place. Returns 0 when totalCards=0."
+          example: 30.0
+
+    Notification:
+      type: object
+      description: In-app notification sent when a user is assigned to a card or added to a board.
+      required: [id, type, read, message, createdAt]
+      properties:
+        id:
+          $ref: "#/components/schemas/Cuid"
+        type:
+          type: string
+          enum: [CARD_ASSIGNED, ADDED_TO_BOARD]
+        boardId:
+          $ref: "#/components/schemas/Cuid"
+        cardId:
+          type: string
+          nullable: true
+          description: Populated for CARD_ASSIGNED notifications.
+          example: clxk2p9fy0000l203abc55card
+        actor:
+          $ref: "#/components/schemas/UserSummary"
+        message:
+          type: string
+          description: Pre-formatted human-readable message.
+          example: "Jane assigned you to 'Fix login bug' in Project Alpha"
+        read:
+          type: boolean
+          example: false
+        createdAt:
+          $ref: "#/components/schemas/IsoDateTime"
+
+    # ── Request Bodies ────────────────────────────────────────────────────────
+
+    RegisterRequest:
+      type: object
+      required: [name, email, password]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: Jane Doe
+        email:
+          type: string
+          format: email
+          example: jane@example.com
+        password:
+          type: string
+          minLength: 8
+          description: Plain-text password; hashed with bcrypt (cost 12) before storage.
+          example: securePass1
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          example: jane@example.com
+        password:
+          type: string
+          example: securePass1
+
+    AuthResponse:
+      type: object
+      description: Returned by both register (201) and login (200).
+      required: [accessToken, user]
+      properties:
+        accessToken:
+          type: string
+          description: Short-lived JWT (15 min). Include as `Authorization: Bearer <token>`.
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        user:
+          $ref: "#/components/schemas/UserProfile"
+
+    CreateBoardRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: Project Alpha
+        backgroundColor:
+          type: string
+          pattern: "^#[0-9A-Fa-f]{6}$"
+          default: "#4C9BE8"
+          description: One of 6 preset hex colors shown in the color picker.
+          example: "#E84C4C"
+
+    UpdateBoardRequest:
+      type: object
+      description: All fields are optional; only supplied fields are updated.
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: Project Alpha — Renamed
+        backgroundColor:
+          type: string
+          pattern: "^#[0-9A-Fa-f]{6}$"
+          example: "#4CE84C"
+        doneListId:
+          type: string
+          nullable: true
+          description: |
+            ID of the list to designate as the Done list.
+            Pass `null` to remove the explicit designation (rightmost list becomes the default).
+          example: clxk2p9fy0000l203abc99xyz
+
+    InviteMemberRequest:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+          description: Email address of the registered user to invite.
+          example: bob@example.com
+
+    UpdateMemberRoleRequest:
+      type: object
+      required: [role]
+      properties:
+        role:
+          $ref: "#/components/schemas/BoardRole"
+
+    CreateListRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: In Progress
+
+    UpdateListRequest:
+      type: object
+      description: All fields optional. Supply only the fields you want to change.
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: Doing
+        isDoneList:
+          type: boolean
+          description: |
+            Set to `true` to designate this list as the Done list.
+            The server automatically removes the designation from any previously marked list.
+          example: true
+
+    ReorderListsRequest:
+      type: object
+      required: [updates]
+      description: |
+        Batch update of fractional order values after a drag-and-drop operation.
+        The client computes new fractional indices and sends them in a single request.
+      properties:
+        updates:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [id, order]
+            properties:
+              id:
+                $ref: "#/components/schemas/Cuid"
+              order:
+                type: number
+                format: float
+                example: 1.5
+          example:
+            - id: clxk2p9fy0000l203abc11aaa
+              order: 1.5
+            - id: clxk2p9fy0000l203abc22bbb
+              order: 2.5
+
+    CreateCardRequest:
+      type: object
+      required: [title]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+          example: Fix login bug
+
+    UpdateCardRequest:
+      type: object
+      description: All fields optional. Supply only the fields to change.
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+          example: Fix login redirect bug
+        description:
+          type: string
+          nullable: true
+          description: Markdown string. Pass null to clear the description.
+          example: "## Steps\n1. Navigate to /login"
+        dueDate:
+          type: string
+          format: date-time
+          nullable: true
+          description: ISO 8601 UTC. Pass null to remove the due date.
+          example: "2026-03-28T00:00:00.000Z"
+        labels:
+          type: array
+          items:
+            $ref: "#/components/schemas/LabelColor"
+          description: Full replacement of the card's label array.
+          example: ["red", "green"]
+
+    MoveCardRequest:
+      type: object
+      required: [cardId, targetListId, newOrder]
+      description: |
+        Handles both same-list reordering and cross-list moves in a single request.
+        After a successful move, the server broadcasts a `card:moved` WebSocket event
+        to all members of the board.
+      properties:
+        cardId:
+          $ref: "#/components/schemas/Cuid"
+        targetListId:
+          $ref: "#/components/schemas/Cuid"
+          description: |
+            The list the card should land in. For a within-list reorder,
+            this is the same as the card's current listId.
+        newOrder:
+          type: number
+          format: float
+          description: New fractional index within targetListId.
+          example: 2.5
+
+    AssigneeRequest:
+      type: object
+      required: [userId]
+      properties:
+        userId:
+          $ref: "#/components/schemas/Cuid"
+          description: ID of the board member to assign to the card.
+
+    # ── Error Responses ───────────────────────────────────────────────────────
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: Machine-readable error code constant.
+          example: INVALID_CREDENTIALS
+        message:
+          type: string
+          description: Human-readable error description.
+          example: Invalid email or password.
+        errors:
+          type: array
+          description: Field-level validation errors. Only present on 422 responses.
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field:
+                type: string
+                example: email
+              message:
+                type: string
+                example: Invalid email format.
+
+    OkResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+          example: true
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # SHARED PARAMETERS
+  # ───────────────────────────────────────────────────────────────────────────
+  parameters:
+    boardId:
+      name: boardId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Cuid"
+      description: CUID of the target board.
+      example: clxk2p9fy0000l203abc12def
+
+    listId:
+      name: listId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Cuid"
+      description: CUID of the target list.
+      example: clxk2p9fy0000l203abc11aaa
+
+    cardId:
+      name: cardId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Cuid"
+      description: CUID of the target card.
+      example: clxk2p9fy0000l203abc55card
+
+    userId:
+      name: userId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Cuid"
+      description: CUID of the target user.
+      example: clxk2p9fy0000l203abc77user
+
+    notificationId:
+      name: notificationId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Cuid"
+      description: CUID of the target notification.
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # SHARED RESPONSES
+  # ───────────────────────────────────────────────────────────────────────────
+  responses:
+    Unauthorized:
+      description: Missing, expired, or revoked access token.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: UNAUTHORIZED
+            message: Access token is missing or has expired.
+
+    Forbidden:
+      description: Authenticated but insufficient role for this operation.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: FORBIDDEN
+            message: You do not have permission to perform this action.
+
+    NotFound:
+      description: The requested resource does not exist or is not accessible.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: NOT_FOUND
+            message: Resource not found.
+
+    ValidationError:
+      description: One or more request fields failed Zod validation.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: VALIDATION_ERROR
+            message: Request validation failed.
+            errors:
+              - field: password
+                message: Password must be at least 8 characters.
+
+    InternalError:
+      description: Unexpected server error.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: INTERNAL_ERROR
+            message: An unexpected error occurred. Please try again.
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GLOBAL SECURITY (override per-endpoint where auth is not required)
+# ─────────────────────────────────────────────────────────────────────────────
+security:
+  - BearerAuth: []
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PATHS
+# ─────────────────────────────────────────────────────────────────────────────
+paths:
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # AUTH
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a new user account
+      description: |
+        Creates a new user account, hashes the password with bcrypt (cost 12),
+        auto-logs the user in, and returns an access token + sets the refresh
+        token cookie.
+
+        On success the client should store `accessToken` in memory (NOT
+        localStorage) and rely on the HttpOnly cookie for refresh.
+      operationId: registerUser
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+            example:
+              name: Jane Doe
+              email: jane@example.com
+              password: securePass1
+      responses:
+        "201":
+          description: Account created. User is automatically logged in.
+          headers:
+            Set-Cookie:
+              description: |
+                `refreshToken=<opaque-token>; HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth/refresh; Max-Age=2592000`
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+              example:
+                accessToken: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+                user:
+                  id: clxk2p9fy0000l203abc12def
+                  name: Jane Doe
+                  email: jane@example.com
+                  avatarColor: "#4C9BE8"
+                  createdAt: "2026-03-23T10:00:00.000Z"
+        "409":
+          description: Email address is already registered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: EMAIL_TAKEN
+                message: An account with this email already exists.
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in with email and password
+      description: |
+        Validates credentials and returns a new access token. A new refresh
+        token cookie is also issued (rotating refresh tokens).
+
+        For security, the error message is identical whether the email is
+        unknown or the password is wrong — no enumeration hint is given.
+      operationId: loginUser
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+            example:
+              email: jane@example.com
+              password: securePass1
+      responses:
+        "200":
+          description: Login successful.
+          headers:
+            Set-Cookie:
+              description: |
+                `refreshToken=<opaque-token>; HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth/refresh; Max-Age=2592000`
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "401":
+          description: Invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: INVALID_CREDENTIALS
+                message: Invalid email or password.
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          description: Too many login attempts. Retry after the indicated period.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: RATE_LIMITED
+                message: Too many requests. Please try again later.
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Refresh the access token
+      description: |
+        Uses the `refreshToken` HttpOnly cookie to issue a new access token.
+        The old refresh token is rotated (deleted and replaced) to prevent
+        replay attacks.
+
+        Called automatically by the Axios interceptor when a 401 is received.
+        No request body is required — the cookie is read server-side.
+      operationId: refreshToken
+      security: []
+      responses:
+        "200":
+          description: New access token issued.
+          headers:
+            Set-Cookie:
+              description: Rotated refresh token cookie.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accessToken]
+                properties:
+                  accessToken:
+                    type: string
+                    example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        "401":
+          description: Refresh token is missing, expired, or has been revoked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: REFRESH_TOKEN_INVALID
+                message: Session expired. Please log in again.
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Log out and invalidate the session
+      description: |
+        - Deletes the refresh token record from the database.
+        - Adds the access token's `jti` to the Redis blacklist (TTL = remaining token lifetime).
+        - Clears the `refreshToken` cookie.
+
+        After a successful logout the client should discard the in-memory
+        access token and redirect the user to `/login`.
+      operationId: logoutUser
+      responses:
+        "204":
+          description: Logout successful. No response body.
+          headers:
+            Set-Cookie:
+              description: Cookie is cleared (`Max-Age=0`).
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Get the current authenticated user's profile
+      description: Returns the profile of the user identified by the Bearer token.
+      operationId: getCurrentUser
+      responses:
+        "200":
+          description: Current user's profile.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserProfile"
+              example:
+                id: clxk2p9fy0000l203abc12def
+                name: Jane Doe
+                email: jane@example.com
+                avatarColor: "#4C9BE8"
+                createdAt: "2026-03-23T10:00:00.000Z"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # BOARDS
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  /boards:
+    get:
+      tags: [Boards]
+      summary: List all boards for the current user
+      description: |
+        Returns all boards the authenticated user owns or is a member of,
+        sorted by `updatedAt` descending (most recently updated first).
+        Use the `myRole` field to distinguish owned boards (`ADMIN`) from
+        shared boards (`MEMBER`) for dashboard grouping.
+      operationId: listBoards
+      responses:
+        "200":
+          description: Array of board summaries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [boards]
+                properties:
+                  boards:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BoardSummary"
+              example:
+                boards:
+                  - id: clxk2p9fy0000l203abc12def
+                    name: Project Alpha
+                    backgroundColor: "#4C9BE8"
+                    memberCount: 3
+                    updatedAt: "2026-03-23T10:00:00.000Z"
+                    myRole: ADMIN
+                  - id: clxk2p9fy0000l203abc99xyz
+                    name: Design Sprint
+                    backgroundColor: "#E84C4C"
+                    memberCount: 5
+                    updatedAt: "2026-03-22T08:30:00.000Z"
+                    myRole: MEMBER
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    post:
+      tags: [Boards]
+      summary: Create a new board
+      description: |
+        Creates a new board. The authenticated user is automatically added as
+        `ADMIN` via a `BoardMember` record.
+
+        **Limits:** A user cannot own more than 100 boards.
+
+        **WebSocket:** No event is emitted (only the creator sees the new board
+        until they invite others).
+      operationId: createBoard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBoardRequest"
+            example:
+              name: Project Alpha
+              backgroundColor: "#4C9BE8"
+      responses:
+        "201":
+          description: Board created. Redirects client to `/board/:id`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BoardSummary"
+              example:
+                id: clxk2p9fy0000l203abc12def
+                name: Project Alpha
+                backgroundColor: "#4C9BE8"
+                memberCount: 1
+                updatedAt: "2026-03-23T10:00:00.000Z"
+                myRole: ADMIN
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /boards/{boardId}:
+    parameters:
+      - $ref: "#/components/parameters/boardId"
+
+    get:
+      tags: [Boards]
+      summary: Get a board with all lists and cards
+      description: |
+        Returns the full board payload used to render the board view.
+        Includes all lists (ordered by `order` asc), each with their full
+        card array (ordered by `order` asc), all board members, and the
+        computed progress object.
+
+        Requires the caller to be a member of the board.
+        Returns `403` (not `404`) when the board exists but the caller is not a member,
+        to avoid leaking board existence.
+      operationId: getBoardById
+      responses:
+        "200":
+          description: Full board detail.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BoardDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Board not found or caller is not a board member.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: BOARD_ACCESS_DENIED
+                message: Board not found or access denied.
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    patch:
+      tags: [Boards]
+      summary: Update board settings
+      description: |
+        Partially updates a board. Requires `ADMIN` role.
+        Updatable fields: `name`, `backgroundColor`, `doneListId`.
+
+        Setting `doneListId` to a valid list ID marks that list as the Done
+        list and removes the designation from any previously marked list.
+        Setting `doneListId` to `null` clears the explicit designation and
+        reverts to the implicit rightmost-list rule.
+
+        **WebSocket:** Emits `board:updated` to `board:{boardId}`.
+      operationId: updateBoard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateBoardRequest"
+            example:
+              name: Project Alpha v2
+              backgroundColor: "#4CE84C"
+      responses:
+        "200":
+          description: Board updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BoardSummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    delete:
+      tags: [Boards]
+      summary: Permanently delete a board
+      description: |
+        Deletes the board and cascades to all lists, cards, assignee records,
+        and notifications referencing this board. Requires `ADMIN` role.
+
+        **WebSocket:** Emits `board:deleted` to `board:{boardId}` before the
+        room is destroyed, so connected clients can show the "board deleted"
+        overlay and redirect to the dashboard.
+      operationId: deleteBoard
+      responses:
+        "204":
+          description: Board deleted. No response body.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # BOARD MEMBERS
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  /boards/{boardId}/members:
+    parameters:
+      - $ref: "#/components/parameters/boardId"
+
+    get:
+      tags: [Board Members]
+      summary: List all members of a board
+      description: |
+        Returns the full membership list including each member's card count
+        on this board. Requires board membership (any role).
+      operationId: listBoardMembers
+      responses:
+        "200":
+          description: Array of board members.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [members]
+                properties:
+                  members:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BoardMember"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    post:
+      tags: [Board Members]
+      summary: Invite a user to the board by email
+      description: |
+        Looks up the user by email address and adds them as a `MEMBER` of the
+        board. The invited user immediately sees the board on their dashboard.
+        Requires `ADMIN` role.
+
+        **WebSocket:** Emits `board:member-added` to `board:{boardId}`.
+        The invited user's dashboard updates in real time via their personal
+        `user:{userId}` socket room.
+      operationId: inviteBoardMember
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InviteMemberRequest"
+            example:
+              email: bob@example.com
+      responses:
+        "201":
+          description: Member added.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BoardMember"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No registered account found for the given email.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: USER_NOT_FOUND
+                message: No account found with that email.
+        "409":
+          description: The user is already a member of this board.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: ALREADY_MEMBER
+                message: This user is already a member of the board.
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /boards/{boardId}/members/{userId}:
+    parameters:
+      - $ref: "#/components/parameters/boardId"
+      - $ref: "#/components/parameters/userId"
+
+    patch:
+      tags: [Board Members]
+      summary: Update a member's role
+      description: |
+        Promotes or demotes a board member. Requires `ADMIN` role.
+
+        **Constraint:** A Board Admin cannot demote themselves if they are the
+        sole admin — the server returns `409` in that case.
+      operationId: updateBoardMemberRole
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateMemberRoleRequest"
+            example:
+              role: ADMIN
+      responses:
+        "200":
+          description: Member role updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BoardMember"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Cannot demote the sole admin of the board.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: SOLE_ADMIN
+                message: You must promote another member to Admin before demoting yourself.
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    delete:
+      tags: [Board Members]
+      summary: Remove a member from the board
+      description: |
+        Removes a member from the board. Requires `ADMIN` role.
+        The removed user immediately loses access and the board disappears
+        from their dashboard.
+
+        **WebSocket:** Emits `board:member-removed` to `board:{boardId}`.
+        If the removed user is currently viewing the board, they receive the
+        `board:member-removed` event and are shown the "access revoked" overlay.
+      operationId: removeBoardMember
+      responses:
+        "204":
+          description: Member removed. No response body.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # LISTS
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  /boards/{boardId}/lists:
+    parameters:
+      - $ref: "#/components/parameters/boardId"
+
+    post:
+      tags: [Lists]
+      summary: Create a new list on a board
+      description: |
+        Creates a new list at the rightmost position (highest `order` value + 1).
+        Requires board membership.
+
+        **Limit:** Maximum 50 lists per board. Returns `422` with code
+        `LIST_LIMIT_REACHED` if exceeded.
+
+        **WebSocket:** Emits `list:created` to `board:{boardId}`.
+      operationId: createList
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateListRequest"
+            example:
+              name: In Progress
+      responses:
+        "201":
+          description: List created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/List"
+              example:
+                id: clxk2p9fy0000l203abc11aaa
+                boardId: clxk2p9fy0000l203abc12def
+                name: In Progress
+                order: 3.0
+                isDoneList: false
+                cardCount: 0
+                cards: []
+                createdAt: "2026-03-23T10:00:00.000Z"
+                updatedAt: "2026-03-23T10:00:00.000Z"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          description: Validation error or list limit reached.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                validationError:
+                  summary: Missing name
+                  value:
+                    code: VALIDATION_ERROR
+                    message: Request validation failed.
+                    errors:
+                      - field: name
+                        message: List name is required.
+                limitReached:
+                  summary: 50-list cap exceeded
+                  value:
+                    code: LIST_LIMIT_REACHED
+                    message: Boards are limited to 50 lists.
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /boards/{boardId}/lists/reorder:
+    parameters:
+      - $ref: "#/components/parameters/boardId"
+
+    patch:
+      tags: [Lists]
+      summary: Batch reorder lists after drag-and-drop
+      description: |
+        Accepts an array of `{ id, order }` pairs and updates all of them in a
+        single database transaction. Requires board membership.
+
+        The client computes new fractional index values using the
+        `generate-between` algorithm and calls this endpoint once the user
+        drops the dragged list.
+
+        **WebSocket:** Emits `lists:reordered` to `board:{boardId}`.
+      operationId: reorderLists
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReorderListsRequest"
+            example:
+              updates:
+                - id: clxk2p9fy0000l203abc11aaa
+                  order: 1.5
+                - id: clxk2p9fy0000l203abc22bbb
+                  order: 2.5
+      responses:
+        "200":
+          description: Lists reordered successfully.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /boards/{boardId}/lists/{listId}:
+    parameters:
+      - $ref: "#/components/parameters/boardId"
+      - $ref: "#/components/parameters/listId"
+
+    patch:
+      tags: [Lists]
+      summary: Rename a list or mark it as the Done list
+      description: |
+        Partially updates a list. Accepted fields: `name`, `isDoneList`.
+        Requires board membership.
+
+        When `isDoneList: true` is sent, the server atomically:
+        1. Clears `isDoneList` from any previously marked list on this board.
+        2. Sets `isDoneList = true` on the target list.
+        3. Recalculates and broadcasts the updated `BoardProgress`.
+
+        **WebSocket:** Emits `list:updated` to `board:{boardId}`.
+      operationId: updateList
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateListRequest"
+            examples:
+              rename:
+                summary: Rename
+                value:
+                  name: Doing
+              markDone:
+                summary: Mark as Done list
+                value:
+                  isDoneList: true
+      responses:
+        "200":
+          description: List updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/List"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    delete:
+      tags: [Lists]
+      summary: Delete a list and all its cards
+      description: |
+        Permanently deletes the list and cascades to all cards (and their
+        assignee records) within the list. Requires board membership.
+
+        **WebSocket:** Emits `list:deleted` to `board:{boardId}`.
+      operationId: deleteList
+      responses:
+        "204":
+          description: List deleted. No response body.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # CARDS
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  /boards/{boardId}/lists/{listId}/cards:
+    parameters:
+      - $ref: "#/components/parameters/boardId"
+      - $ref: "#/components/parameters/listId"
+
+    post:
+      tags: [Cards]
+      summary: Create a card in a list
+      description: |
+        Creates a new card at the bottom of the specified list (highest
+        `order` + 1). Requires board membership.
+
+        **Limit:** Maximum 500 cards per list. Returns `422` with code
+        `CARD_LIMIT_REACHED` if exceeded.
+
+        **WebSocket:** Emits `card:created` to `board:{boardId}`.
+      operationId: createCard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateCardRequest"
+            example:
+              title: Fix login bug
+      responses:
+        "201":
+          description: Card created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Card"
+              example:
+                id: clxk2p9fy0000l203abc55card
+                listId: clxk2p9fy0000l203abc11aaa
+                title: Fix login bug
+                description: null
+                order: 1.0
+                dueDate: null
+                labels: []
+                assignees: []
+                createdAt: "2026-03-23T10:00:00.000Z"
+                updatedAt: "2026-03-23T10:00:00.000Z"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Board or list not found.
+          $ref: "#/components/responses/NotFound"
+        "422":
+          description: Validation error or card limit reached.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                cardLimitReached:
+                  value:
+                    code: CARD_LIMIT_REACHED
+                    message: Lists are limited to 500 cards.
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /cards/{cardId}:
+    parameters:
+      - $ref: "#/components/parameters/cardId"
+
+    patch:
+      tags: [Cards]
+      summary: Update card fields
+      description: |
+        Partially updates a card. All fields are optional — only supplied
+        fields are overwritten. Requires board membership (the card's board
+        is resolved server-side from `cardId`).
+
+        Updatable fields: `title`, `description`, `dueDate`, `labels`.
+        For assignees, use the `/cards/:cardId/assignees` endpoints.
+
+        **WebSocket:** Emits `card:updated` with only the changed fields
+        to `board:{boardId}`.
+      operationId: updateCard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateCardRequest"
+            example:
+              title: Fix login redirect bug
+              dueDate: "2026-03-28T00:00:00.000Z"
+              labels: ["red"]
+      responses:
+        "200":
+          description: Card updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Card"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    delete:
+      tags: [Cards]
+      summary: Delete a card
+      description: |
+        Permanently deletes the card and its assignee records. Requires board
+        membership.
+
+        **WebSocket:** Emits `card:deleted` with `{ id, listId }` to
+        `board:{boardId}`.
+      operationId: deleteCard
+      responses:
+        "204":
+          description: Card deleted. No response body.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /cards/reorder:
+    patch:
+      tags: [Cards]
+      summary: Move or reorder a card (drag-and-drop)
+      description: |
+        Handles both **within-list reorder** and **cross-list move** in a single
+        request. The client computes the new fractional index and sends it here
+        immediately after the user drops the card (optimistic UI has already
+        updated the local state).
+
+        **Within-list reorder:** `targetListId` equals the card's current `listId`.
+
+        **Cross-list move:** `targetListId` is different. The server updates
+        `cards.listId` and `cards.order` atomically.
+
+        Requires board membership (resolved from `cardId`).
+
+        **WebSocket:** Emits `card:moved` with `{ id, targetListId, newOrder }`
+        to `board:{boardId}`. The progress bar is recalculated and
+        `board:updated` (with new `progress`) is also emitted if the card
+        crossed a Done/non-Done list boundary.
+      operationId: moveCard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MoveCardRequest"
+            example:
+              cardId: clxk2p9fy0000l203abc55card
+              targetListId: clxk2p9fy0000l203abc22bbb
+              newOrder: 2.5
+      responses:
+        "200":
+          description: Card moved/reordered successfully.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # CARD ASSIGNEES
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  /cards/{cardId}/assignees:
+    parameters:
+      - $ref: "#/components/parameters/cardId"
+
+    post:
+      tags: [Card Assignees]
+      summary: Assign a board member to a card
+      description: |
+        Adds a `CardAssignee` record linking the given `userId` to this card.
+        The `userId` must already be a member of the board.
+        Requires board membership.
+
+        **Side effects:**
+        - Creates a `CARD_ASSIGNED` notification for the assigned user.
+        - Increments the assignee's `cardCount` in the board member summary.
+
+        **WebSocket:** Emits `card:assignee-added` to `board:{boardId}`.
+        Emits `notification:new` to `user:{assignedUserId}`.
+      operationId: assignMemberToCard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AssigneeRequest"
+            example:
+              userId: clxk2p9fy0000l203abc77user
+      responses:
+        "201":
+          description: Member assigned to card.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CardAssignee"
+              example:
+                userId: clxk2p9fy0000l203abc77user
+                name: Jane Doe
+                avatarColor: "#4C9BE8"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Card not found, or userId is not a board member.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: NOT_FOUND
+                message: User is not a member of this board.
+        "409":
+          description: User is already assigned to this card.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: ALREADY_ASSIGNED
+                message: This user is already assigned to the card.
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /cards/{cardId}/assignees/{userId}:
+    parameters:
+      - $ref: "#/components/parameters/cardId"
+      - $ref: "#/components/parameters/userId"
+
+    delete:
+      tags: [Card Assignees]
+      summary: Unassign a member from a card
+      description: |
+        Removes the `CardAssignee` record. Requires board membership.
+
+        **WebSocket:** Emits `card:assignee-removed` with `{ cardId, userId }`
+        to `board:{boardId}`.
+      operationId: unassignMemberFromCard
+      responses:
+        "204":
+          description: Assignee removed. No response body.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # NOTIFICATIONS
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  /notifications:
+    get:
+      tags: [Notifications]
+      summary: Get notifications for the current user
+      description: |
+        Returns unread notifications + the most recent 20 notifications
+        (read or unread), sorted by `createdAt` descending.
+        Used to populate the notification dropdown in the top navigation bar.
+      operationId: listNotifications
+      responses:
+        "200":
+          description: Notification list.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [notifications, unreadCount]
+                properties:
+                  notifications:
+                    type: array
+                    maxItems: 20
+                    items:
+                      $ref: "#/components/schemas/Notification"
+                  unreadCount:
+                    type: integer
+                    minimum: 0
+                    description: Total unread notification count (used for the badge number).
+                    example: 3
+              example:
+                unreadCount: 2
+                notifications:
+                  - id: clxk2p9fy0000l203abc88notif
+                    type: CARD_ASSIGNED
+                    boardId: clxk2p9fy0000l203abc12def
+                    cardId: clxk2p9fy0000l203abc55card
+                    actor:
+                      id: clxk2p9fy0000l203abc77user
+                      name: Bob Smith
+                      email: bob@example.com
+                      avatarColor: "#E84C4C"
+                    message: "Bob Smith assigned you to 'Fix login bug' in Project Alpha"
+                    read: false
+                    createdAt: "2026-03-23T09:45:00.000Z"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /notifications/read-all:
+    patch:
+      tags: [Notifications]
+      summary: Mark all notifications as read
+      description: Sets `read = true` on all unread notifications for the current user.
+      operationId: markAllNotificationsRead
+      responses:
+        "200":
+          description: All notifications marked as read.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /notifications/{notificationId}/read:
+    parameters:
+      - $ref: "#/components/parameters/notificationId"
+
+    patch:
+      tags: [Notifications]
+      summary: Mark a single notification as read
+      description: |
+        Sets `read = true` on the specified notification. Only the notification's
+        recipient can mark it as read (the server validates ownership).
+      operationId: markNotificationRead
+      responses:
+        "200":
+          description: Notification marked as read.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Notification"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Notification does not belong to the current user.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: FORBIDDEN
+                message: You do not have permission to access this notification.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
